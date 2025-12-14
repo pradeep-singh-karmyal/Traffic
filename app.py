@@ -15,15 +15,47 @@ mode = st.sidebar.selectbox("Select Mode", ["ATCC - Vehicle Counting", "ANPR - N
 
 uploaded_file = st.file_uploader("Upload Image / Video", type=["jpg", "jpeg", "png", "mp4", "avi", "mov"])
 
-# Load models
-VEHICLE_MODEL = YOLO("yolov8n.pt")    
-PLATE_MODEL = YOLO("models/anpr_detector.pt")  
-OCR = easyocr.Reader(['en'], gpu=False)
+# Lazy-load models to avoid heavy startup and handle missing files
+VEHICLE_MODEL = None
+PLATE_MODEL = None
+OCR = None
+
+def load_vehicle_model():
+    global VEHICLE_MODEL
+    if VEHICLE_MODEL is None:
+        try:
+            VEHICLE_MODEL = YOLO("yolov8n.pt")
+        except Exception as e:
+            st.error(f"Failed to load vehicle model: {e}")
+    return VEHICLE_MODEL
+
+def load_plate_model():
+    global PLATE_MODEL
+    if PLATE_MODEL is None:
+        try:
+            PLATE_MODEL = YOLO("models/anpr_detector.pt")
+        except Exception as e:
+            st.error(f"Failed to load plate model: {e}")
+    return PLATE_MODEL
+
+def load_ocr():
+    global OCR
+    if OCR is None:
+        try:
+            OCR = easyocr.Reader(['en'], gpu=False)
+        except Exception as e:
+            st.error(f"Failed to initialize OCR: {e}")
+    return OCR
 
 vehicle_classes = ["car", "truck", "bus", "motorcycle", "motorbike", "bicycle"]
 
 def count_vehicles_yolo(frame):
-    results = VEHICLE_MODEL(frame, verbose=False)
+    model = load_vehicle_model()
+    if model is None:
+        st.warning("Vehicle model not loaded. Install or place 'yolov8n.pt' in the project root.")
+        return frame, {k:0 for k in ["car","truck","bus","motorcycle","bicycle"]}, 0
+
+    results = model(frame, verbose=False)
     boxes = results[0].boxes
 
     summary = {
@@ -56,23 +88,92 @@ def count_vehicles_yolo(frame):
 
 
 def run_anpr(frame):
-    plate_results = PLATE_MODEL(frame, conf=0.3, verbose=False)
+    model = load_plate_model()
+    ocr = load_ocr()
+
+    if model is None:
+        st.warning("Plate model not loaded. Place 'models/anpr_detector.pt' in the models/ folder.")
+        return frame, {"plate":"NoModel"}
+
+    if ocr is None:
+        st.warning("OCR not initialized.")
+        return frame, {"plate":"NoOCR"}
+
+    plate_results = model(frame, conf=0.3, verbose=False)
 
     if len(plate_results[0].boxes) == 0:
-        return frame, "No Plate Found"
+        return frame, {"plate":"No Plate Found"}
 
     box = plate_results[0].boxes[0]
     x1, y1, x2, y2 = map(int, box.xyxy[0])
     plate_img = frame[y1:y2, x1:x2]
 
-    text = OCR.readtext(plate_img, detail=0)
+    text = ocr.readtext(plate_img, detail=0)
     plate_text = text[0] if text else "Not Readable"
 
     cv2.rectangle(frame, (x1,y1), (x2,y2), (255,0,0), 2)
     cv2.putText(frame, plate_text, (x1, y1 - 5),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,0,0), 2)
 
-    return frame, plate_text
+    # Parse plate and attempt registry lookup
+    parsed, state_code, district = parse_plate(plate_text)
+    state_name = STATE_CODES.get(state_code, "Unknown")
+    registry = lookup_registry(parsed)
+
+    info = {
+        "plate": plate_text,
+        "normalized": parsed,
+        "state_code": state_code,
+        "state": state_name,
+        "district": district,
+        "registry": registry,
+    }
+
+    return frame, info
+
+
+# Plate parsing and registry lookup
+import re
+STATE_CODES = {
+    "DL": "Delhi",
+    "MH": "Maharashtra",
+    "UP": "Uttar Pradesh",
+    "TN": "Tamil Nadu",
+    "KA": "Karnataka",
+    "CH": "Chandigarh",
+    "RJ": "Rajasthan",
+    "PB": "Punjab",
+    "WB": "West Bengal",
+    "HR": "Haryana",
+    "GJ": "Gujarat",
+    "KL": "Kerala",
+}
+
+def parse_plate(text):
+    if not text:
+        return "", "", ""
+    s = re.sub(r'[^A-Za-z0-9]', '', str(text)).upper()
+    state = s[:2] if len(s) >= 2 else ""
+    district = s[2:4] if len(s) >= 4 else ""
+    return s, state, district
+
+def lookup_registry(normalized_plate):
+    try:
+        import os
+        csv_path = os.path.join(os.getcwd(), "plate_registry.csv")
+        if not os.path.exists(csv_path):
+            return None
+        df = pd.read_csv(csv_path, dtype=str)
+        df['plate_norm'] = df['plate'].str.replace(r'[^A-Za-z0-9]', '', regex=True).str.upper()
+        row = df[df['plate_norm'] == normalized_plate]
+        if row.empty:
+            return None
+        rec = row.iloc[0].to_dict()
+        # Remove helper column
+        rec.pop('plate_norm', None)
+        return rec
+    except Exception:
+        return None
 
 
 
@@ -99,9 +200,21 @@ if uploaded_file:
             st.success(f"Total Vehicles: {total}")
 
         elif mode == "ANPR - Number Plate Recognition":
-            out_img, plate_num = run_anpr(frame)
+            out_img, plate_info = run_anpr(frame)
             st.image(out_img, channels="BGR")
-            st.success(f"Detected Plate: {plate_num}")
+
+            if isinstance(plate_info, dict):
+                st.subheader("Detected Plate")
+                st.write(plate_info.get('plate', ''))
+                st.write("Normalized:", plate_info.get('normalized', ''))
+                st.write("State:", plate_info.get('state', 'Unknown'))
+                if plate_info.get('registry') is not None:
+                    st.subheader("Vehicle Registration Data")
+                    st.dataframe(pd.DataFrame([plate_info.get('registry')]))
+                else:
+                    st.info("No registry entry found for this plate (local CSV lookup).")
+            else:
+                st.success(f"Detected Plate: {plate_info}")
 
 
     # VIDEO MODE
